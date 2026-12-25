@@ -2,7 +2,7 @@
 #![allow(deprecated)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String,
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, String,
 };
 
 #[contracterror]
@@ -20,6 +20,8 @@ pub enum Error {
     Unauthorized = 9,
     BetAlreadyClaimed = 10,
     NoWinningsToClaim = 11,
+    Overflow = 12,
+    EmptyTitle = 13,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -37,6 +39,7 @@ pub struct Market {
     pub id: u64,
     pub creator: Address,
     pub resolver: Address,
+    pub token: Address,
     pub title: String,
     pub description: String,
     pub deadline: u64,
@@ -60,6 +63,7 @@ pub struct Bet {
 #[contracttype]
 pub enum DataKey {
     Admin,
+    Token,
     MarketCounter,
     Market(u64),
     UserBet(Address, u64),
@@ -73,13 +77,14 @@ pub struct PredictionMarketContract;
 
 #[contractimpl]
 impl PredictionMarketContract {
-    /// Initialize contract with admin address
-    pub fn init(env: Env, admin: Address) -> Result<(), Error> {
+    /// Initialize contract with admin address and collateral SAC/token address
+    pub fn init(env: Env, admin: Address, token: Address) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::AlreadyInitialized);
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::Token, &token);
         env.storage().instance().set(&DataKey::MarketCounter, &0u64);
         env.storage()
             .instance()
@@ -87,7 +92,7 @@ impl PredictionMarketContract {
         Ok(())
     }
 
-    /// Create a new binary prediction market
+    /// Create a new binary prediction market denominated in the protocol collateral token
     pub fn create_market(
         env: Env,
         creator: Address,
@@ -96,25 +101,36 @@ impl PredictionMarketContract {
         description: String,
         deadline: u64,
     ) -> Result<u64, Error> {
+        let token: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)?;
+
         creator.require_auth();
+
+        if title.is_empty() {
+            return Err(Error::EmptyTitle);
+        }
 
         if deadline <= env.ledger().timestamp() {
             return Err(Error::MarketClosed);
         }
 
-        let mut counter: u64 = env
+        let current_counter: u64 = env
             .storage()
             .instance()
             .get(&DataKey::MarketCounter)
-            .unwrap_or(0);
-        counter += 1;
+            .unwrap_or(0u64);
+        let counter = current_counter.checked_add(1).ok_or(Error::Overflow)?;
 
         let market = Market {
             id: counter,
-            creator,
-            resolver,
-            title,
-            description,
+            creator: creator.clone(),
+            resolver: resolver.clone(),
+            token,
+            title: title.clone(),
+            description: description.clone(),
             deadline,
             total_yes_amount: 0,
             total_no_amount: 0,
@@ -122,9 +138,13 @@ impl PredictionMarketContract {
             resolved_at: 0,
         };
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::Market(counter), &market);
+        let market_key = DataKey::Market(counter);
+        env.storage().persistent().set(&market_key, &market);
+        env.storage().persistent().extend_ttl(
+            &market_key,
+            STORAGE_TTL_THRESHOLD,
+            STORAGE_TTL_EXTEND,
+        );
         env.storage()
             .instance()
             .set(&DataKey::MarketCounter, &counter);
@@ -132,13 +152,15 @@ impl PredictionMarketContract {
             .instance()
             .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
 
-        env.events()
-            .publish((symbol_short!("mkt_new"), counter), market.deadline);
+        env.events().publish(
+            (symbol_short!("mkt_new"), counter),
+            (creator, resolver, title, description, deadline),
+        );
 
         Ok(counter)
     }
 
-    /// Place a bet on an outcome (Yes = 1, No = 2)
+    /// Place a collateralized bet on an outcome (Yes = 1, No = 2)
     pub fn place_bet(
         env: Env,
         user: Address,
@@ -158,10 +180,11 @@ impl PredictionMarketContract {
             _ => return Err(Error::InvalidOutcome),
         };
 
+        let market_key = DataKey::Market(market_id);
         let mut market: Market = env
             .storage()
             .persistent()
-            .get(&DataKey::Market(market_id))
+            .get(&market_key)
             .ok_or(Error::MarketNotFound)?;
 
         if env.ledger().timestamp() >= market.deadline {
@@ -172,7 +195,7 @@ impl PredictionMarketContract {
             return Err(Error::MarketAlreadyResolved);
         }
 
-        // Record bet
+        // Load or create user's bet record
         let bet_key = DataKey::UserBet(user.clone(), market_id);
         let mut user_bet = env.storage().persistent().get(&bet_key).unwrap_or(Bet {
             user: user.clone(),
@@ -182,25 +205,49 @@ impl PredictionMarketContract {
             claimed: false,
         });
 
-        // Ensure user does not cross-bet in this simple parimutuel version
+        // Prevent cross-betting on both sides in the same parimutuel pool
         if user_bet.amount > 0 && user_bet.outcome != chosen_outcome {
             return Err(Error::InvalidOutcome);
         }
 
         user_bet.outcome = chosen_outcome;
-        user_bet.amount += amount;
+        user_bet.amount = user_bet.amount.checked_add(amount).ok_or(Error::Overflow)?;
 
-        // Update market totals
         match chosen_outcome {
-            Outcome::Yes => market.total_yes_amount += amount,
-            Outcome::No => market.total_no_amount += amount,
+            Outcome::Yes => {
+                market.total_yes_amount = market
+                    .total_yes_amount
+                    .checked_add(amount)
+                    .ok_or(Error::Overflow)?;
+            }
+            Outcome::No => {
+                market.total_no_amount = market
+                    .total_no_amount
+                    .checked_add(amount)
+                    .ok_or(Error::Overflow)?;
+            }
             _ => return Err(Error::InvalidOutcome),
         }
 
+        // Pull collateral tokens from user into contract escrow
+        let contract_address = env.current_contract_address();
+        let token_client = token::Client::new(&env, &market.token);
+        token_client.transfer(&user, &contract_address, &amount);
+
+        // Persist updated state and extend TTLs
+        env.storage().persistent().set(&market_key, &market);
+        env.storage().persistent().extend_ttl(
+            &market_key,
+            STORAGE_TTL_THRESHOLD,
+            STORAGE_TTL_EXTEND,
+        );
+        env.storage().persistent().set(&bet_key, &user_bet);
         env.storage()
             .persistent()
-            .set(&DataKey::Market(market_id), &market);
-        env.storage().persistent().set(&bet_key, &user_bet);
+            .extend_ttl(&bet_key, STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
+        env.storage()
+            .instance()
+            .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
 
         env.events().publish(
             (symbol_short!("bet_new"), market_id, user),
@@ -210,7 +257,7 @@ impl PredictionMarketContract {
         Ok(())
     }
 
-    /// Resolve a market (Resolver authorization required)
+    /// Resolve a market (market resolver or contract admin authorization required)
     pub fn resolve_market(
         env: Env,
         caller: Address,
@@ -219,10 +266,11 @@ impl PredictionMarketContract {
     ) -> Result<(), Error> {
         caller.require_auth();
 
+        let market_key = DataKey::Market(market_id);
         let mut market: Market = env
             .storage()
             .persistent()
-            .get(&DataKey::Market(market_id))
+            .get(&market_key)
             .ok_or(Error::MarketNotFound)?;
 
         if caller != market.resolver {
@@ -248,9 +296,15 @@ impl PredictionMarketContract {
         };
         market.resolved_at = env.ledger().timestamp();
 
+        env.storage().persistent().set(&market_key, &market);
+        env.storage().persistent().extend_ttl(
+            &market_key,
+            STORAGE_TTL_THRESHOLD,
+            STORAGE_TTL_EXTEND,
+        );
         env.storage()
-            .persistent()
-            .set(&DataKey::Market(market_id), &market);
+            .instance()
+            .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
 
         env.events()
             .publish((symbol_short!("mkt_res"), market_id), winning_outcome);
@@ -258,14 +312,15 @@ impl PredictionMarketContract {
         Ok(())
     }
 
-    /// Claim winnings for a resolved market
+    /// Claim escrowed parimutuel winnings (or full refund on Invalid outcome)
     pub fn claim_winnings(env: Env, user: Address, market_id: u64) -> Result<i128, Error> {
         user.require_auth();
 
+        let market_key = DataKey::Market(market_id);
         let market: Market = env
             .storage()
             .persistent()
-            .get(&DataKey::Market(market_id))
+            .get(&market_key)
             .ok_or(Error::MarketNotFound)?;
 
         if market.outcome == Outcome::Pending {
@@ -283,12 +338,13 @@ impl PredictionMarketContract {
             return Err(Error::BetAlreadyClaimed);
         }
 
-        let total_pool = market.total_yes_amount + market.total_no_amount;
-        let mut payout: i128 = 0;
+        let total_pool = market
+            .total_yes_amount
+            .checked_add(market.total_no_amount)
+            .ok_or(Error::Overflow)?;
 
-        if market.outcome == Outcome::Invalid {
-            // Refund initial bet
-            payout = bet.amount;
+        let payout: i128 = if market.outcome == Outcome::Invalid {
+            bet.amount
         } else if bet.outcome == market.outcome {
             let winning_pool = match market.outcome {
                 Outcome::Yes => market.total_yes_amount,
@@ -296,20 +352,37 @@ impl PredictionMarketContract {
                 _ => 0,
             };
 
-            if winning_pool > 0 {
-                // Parimutuel share: user_share = (user_bet * total_pool) / winning_pool
-                payout = (bet.amount * total_pool) / winning_pool;
+            if winning_pool <= 0 {
+                return Err(Error::NoWinningsToClaim);
             }
+
+            bet.amount
+                .checked_mul(total_pool)
+                .ok_or(Error::Overflow)?
+                .checked_div(winning_pool)
+                .ok_or(Error::NoWinningsToClaim)?
         } else {
             return Err(Error::NoWinningsToClaim);
-        }
+        };
 
         if payout <= 0 {
             return Err(Error::NoWinningsToClaim);
         }
 
+        // Effects before interactions: mark claimed before transferring tokens
         bet.claimed = true;
         env.storage().persistent().set(&bet_key, &bet);
+        env.storage()
+            .persistent()
+            .extend_ttl(&bet_key, STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
+        env.storage()
+            .instance()
+            .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
+
+        // Release escrowed collateral payout to winner
+        let contract_address = env.current_contract_address();
+        let token_client = token::Client::new(&env, &market.token);
+        token_client.transfer(&contract_address, &user, &payout);
 
         env.events()
             .publish((symbol_short!("mkt_clm"), market_id, user), payout);
@@ -332,12 +405,40 @@ impl PredictionMarketContract {
             .get(&DataKey::UserBet(user, market_id))
     }
 
-    /// Read market counter
+    /// Read total number of created markets
     pub fn get_market_count(env: Env) -> u64 {
         env.storage()
             .instance()
             .get(&DataKey::MarketCounter)
             .unwrap_or(0)
+    }
+
+    /// Read protocol admin address
+    pub fn get_admin(env: Env) -> Result<Address, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)
+    }
+
+    /// Read protocol collateral token address
+    pub fn get_token(env: Env) -> Result<Address, Error> {
+        env.storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)
+    }
+
+    /// Read current collateral balance held in escrow by this contract
+    pub fn get_escrow_balance(env: Env) -> Result<i128, Error> {
+        let token_address: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(Error::NotInitialized)?;
+        let contract_address = env.current_contract_address();
+        let token_client = token::Client::new(&env, &token_address);
+        Ok(token_client.balance(&contract_address))
     }
 }
 

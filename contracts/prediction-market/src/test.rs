@@ -3,63 +3,252 @@
 use super::*;
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
+    token::{Client as TokenClient, StellarAssetClient},
     Env, String,
 };
 
-#[test]
-fn test_prediction_market_lifecycle() {
+struct TestContext<'a> {
+    env: Env,
+    client: PredictionMarketContractClient<'a>,
+    contract_id: Address,
+    token_id: Address,
+    token: TokenClient<'a>,
+    token_admin: StellarAssetClient<'a>,
+    admin: Address,
+    creator: Address,
+    resolver: Address,
+}
+
+fn setup_test<'a>() -> TestContext<'a> {
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().set_timestamp(1000);
 
-    let contract_id = env.register(PredictionMarketContract, ());
-    let client = PredictionMarketContractClient::new(&env, &contract_id);
-
     let admin = Address::generate(&env);
     let creator = Address::generate(&env);
     let resolver = Address::generate(&env);
-    let user1 = Address::generate(&env);
-    let user2 = Address::generate(&env);
 
-    // Initialize
-    client.init(&admin);
+    let token_admin_addr = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(token_admin_addr);
+    let token_id = sac.address();
+    let token = TokenClient::new(&env, &token_id);
+    let token_admin = StellarAssetClient::new(&env, &token_id);
 
-    // Create Market (deadline at 5000)
-    let market_id = client.create_market(
-        &creator,
-        &resolver,
-        &String::from_str(&env, "Will Soroban reach 50M transactions?"),
-        &String::from_str(&env, "Prediction on Stellar network activity"),
+    let contract_id = env.register(PredictionMarketContract, ());
+    let client = PredictionMarketContractClient::new(&env, &contract_id);
+    client.init(&admin, &token_id);
+
+    TestContext {
+        env,
+        client,
+        contract_id,
+        token_id,
+        token,
+        token_admin,
+        admin,
+        creator,
+        resolver,
+    }
+}
+
+#[test]
+fn test_prediction_market_lifecycle_with_token_escrow() {
+    let ctx = setup_test();
+    let user1 = Address::generate(&ctx.env);
+    let user2 = Address::generate(&ctx.env);
+    let user3 = Address::generate(&ctx.env);
+
+    ctx.token_admin.mint(&user1, &1000);
+    ctx.token_admin.mint(&user2, &1000);
+    ctx.token_admin.mint(&user3, &1000);
+
+    assert_eq!(ctx.client.get_admin(), ctx.admin);
+    assert_eq!(ctx.client.get_token(), ctx.token_id);
+    assert_eq!(ctx.client.get_escrow_balance(), 0);
+
+    let market_id = ctx.client.create_market(
+        &ctx.creator,
+        &ctx.resolver,
+        &String::from_str(&ctx.env, "Will Soroban reach 50M transactions?"),
+        &String::from_str(&ctx.env, "Prediction on Stellar network activity"),
         &5000,
     );
     assert_eq!(market_id, 1);
+    assert_eq!(ctx.client.get_market_count(), 1);
 
-    // Place Bets
-    // user1 bets 100 on Yes (1)
-    client.place_bet(&user1, &market_id, &1, &100);
-    // user2 bets 300 on No (2)
-    client.place_bet(&user2, &market_id, &2, &300);
+    // user1 bets 100 on YES, then adds another 100 on YES (total 200 YES)
+    ctx.client.place_bet(&user1, &market_id, &1, &100);
+    ctx.client.place_bet(&user1, &market_id, &1, &100);
+    // user2 bets 200 on YES (total YES = 400)
+    ctx.client.place_bet(&user2, &market_id, &1, &200);
+    // user3 bets 600 on NO (total NO = 600, total pool = 1000)
+    ctx.client.place_bet(&user3, &market_id, &2, &600);
 
-    let market = client.get_market(&market_id);
-    assert_eq!(market.total_yes_amount, 100);
-    assert_eq!(market.total_no_amount, 300);
+    // Verify token escrow balances
+    assert_eq!(ctx.token.balance(&user1), 800);
+    assert_eq!(ctx.token.balance(&user2), 800);
+    assert_eq!(ctx.token.balance(&user3), 400);
+    assert_eq!(ctx.token.balance(&ctx.contract_id), 1000);
+    assert_eq!(ctx.client.get_escrow_balance(), 1000);
+
+    let market = ctx.client.get_market(&market_id);
+    assert_eq!(market.total_yes_amount, 400);
+    assert_eq!(market.total_no_amount, 600);
     assert_eq!(market.outcome, Outcome::Pending);
+    assert_eq!(market.token, ctx.token_id);
 
-    // Fast forward past deadline
-    env.ledger().set_timestamp(6000);
+    // Fast forward past deadline and resolve to YES (1)
+    ctx.env.ledger().set_timestamp(6000);
+    ctx.client.resolve_market(&ctx.resolver, &market_id, &1);
 
-    // Resolve Market in favor of YES (1)
-    client.resolve_market(&resolver, &market_id, &1);
+    let resolved = ctx.client.get_market(&market_id);
+    assert_eq!(resolved.outcome, Outcome::Yes);
+    assert_eq!(resolved.resolved_at, 6000);
 
-    let resolved_market = client.get_market(&market_id);
-    assert_eq!(resolved_market.outcome, Outcome::Yes);
+    // user1 and user2 each own 50% of YES pool -> each receives 500 from 1000 pool
+    let payout1 = ctx.client.claim_winnings(&user1, &market_id);
+    assert_eq!(payout1, 500);
+    assert_eq!(ctx.token.balance(&user1), 1300);
 
-    // User1 claims winnings
-    // Total pool is 400. User1 owned 100% of YES bets, so payout = 400
-    let payout = client.claim_winnings(&user1, &market_id);
-    assert_eq!(payout, 400);
+    let payout2 = ctx.client.claim_winnings(&user2, &market_id);
+    assert_eq!(payout2, 500);
+    assert_eq!(ctx.token.balance(&user2), 1300);
 
-    // User2 lost, claiming fails
-    let err = client.try_claim_winnings(&user2, &market_id);
-    assert!(err.is_err());
+    // Escrow fully drained after all winners claim
+    assert_eq!(ctx.client.get_escrow_balance(), 0);
+
+    // Double claim fails
+    let double_claim = ctx.client.try_claim_winnings(&user1, &market_id);
+    assert_eq!(double_claim, Err(Ok(Error::BetAlreadyClaimed)));
+
+    // Losing bettor cannot claim
+    let loser_claim = ctx.client.try_claim_winnings(&user3, &market_id);
+    assert_eq!(loser_claim, Err(Ok(Error::NoWinningsToClaim)));
+}
+
+#[test]
+fn test_invalid_market_refunds_all_bettors() {
+    let ctx = setup_test();
+    let user1 = Address::generate(&ctx.env);
+    let user2 = Address::generate(&ctx.env);
+
+    ctx.token_admin.mint(&user1, &500);
+    ctx.token_admin.mint(&user2, &500);
+
+    let market_id = ctx.client.create_market(
+        &ctx.creator,
+        &ctx.resolver,
+        &String::from_str(&ctx.env, "Ambiguous Event"),
+        &String::from_str(&ctx.env, "Will be invalidated"),
+        &5000,
+    );
+
+    ctx.client.place_bet(&user1, &market_id, &1, &150);
+    ctx.client.place_bet(&user2, &market_id, &2, &350);
+    assert_eq!(ctx.client.get_escrow_balance(), 500);
+
+    // Admin override resolves market as Invalid (3)
+    ctx.client.resolve_market(&ctx.admin, &market_id, &3);
+
+    assert_eq!(ctx.client.claim_winnings(&user1, &market_id), 150);
+    assert_eq!(ctx.client.claim_winnings(&user2, &market_id), 350);
+    assert_eq!(ctx.token.balance(&user1), 500);
+    assert_eq!(ctx.token.balance(&user2), 500);
+    assert_eq!(ctx.client.get_escrow_balance(), 0);
+}
+
+#[test]
+fn test_guards_and_error_conditions() {
+    let ctx = setup_test();
+    let user1 = Address::generate(&ctx.env);
+    let outsider = Address::generate(&ctx.env);
+
+    ctx.token_admin.mint(&user1, &1000);
+
+    // Re-initialization fails
+    assert_eq!(
+        ctx.client.try_init(&ctx.admin, &ctx.token_id),
+        Err(Ok(Error::AlreadyInitialized))
+    );
+
+    // Empty title fails
+    assert_eq!(
+        ctx.client.try_create_market(
+            &ctx.creator,
+            &ctx.resolver,
+            &String::from_str(&ctx.env, ""),
+            &String::from_str(&ctx.env, "desc"),
+            &5000,
+        ),
+        Err(Ok(Error::EmptyTitle))
+    );
+
+    // Past deadline fails
+    assert_eq!(
+        ctx.client.try_create_market(
+            &ctx.creator,
+            &ctx.resolver,
+            &String::from_str(&ctx.env, "Past Market"),
+            &String::from_str(&ctx.env, "desc"),
+            &999,
+        ),
+        Err(Ok(Error::MarketClosed))
+    );
+
+    let market_id = ctx.client.create_market(
+        &ctx.creator,
+        &ctx.resolver,
+        &String::from_str(&ctx.env, "Valid Market"),
+        &String::from_str(&ctx.env, "desc"),
+        &5000,
+    );
+
+    // Zero/negative bet fails
+    assert_eq!(
+        ctx.client.try_place_bet(&user1, &market_id, &1, &0),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(
+        ctx.client.try_place_bet(&user1, &market_id, &1, &-50),
+        Err(Ok(Error::InvalidAmount))
+    );
+
+    // Invalid outcome fails
+    assert_eq!(
+        ctx.client.try_place_bet(&user1, &market_id, &3, &100),
+        Err(Ok(Error::InvalidOutcome))
+    );
+
+    // Cross-betting fails
+    ctx.client.place_bet(&user1, &market_id, &1, &100);
+    assert_eq!(
+        ctx.client.try_place_bet(&user1, &market_id, &2, &100),
+        Err(Ok(Error::InvalidOutcome))
+    );
+
+    // Claiming before resolution fails
+    assert_eq!(
+        ctx.client.try_claim_winnings(&user1, &market_id),
+        Err(Ok(Error::MarketNotResolved))
+    );
+
+    // Unauthorized resolver fails
+    assert_eq!(
+        ctx.client.try_resolve_market(&outsider, &market_id, &1),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // Betting after deadline fails
+    ctx.env.ledger().set_timestamp(5000);
+    assert_eq!(
+        ctx.client.try_place_bet(&user1, &market_id, &1, &50),
+        Err(Ok(Error::MarketClosed))
+    );
+
+    // Resolving twice fails
+    ctx.client.resolve_market(&ctx.resolver, &market_id, &1);
+    assert_eq!(
+        ctx.client.try_resolve_market(&ctx.resolver, &market_id, &2),
+        Err(Ok(Error::MarketAlreadyResolved))
+    );
 }
