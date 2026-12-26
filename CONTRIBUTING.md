@@ -4,9 +4,9 @@ Thank you for your interest in contributing to **Polai on Stellar**! This reposi
 
 ## Prerequisites
 - [Rust toolchain](https://rustup.rs/) (stable)
-- `wasm32v1-none` / `wasm32-unknown-unknown` targets:
+- `wasm32v1-none` Soroban target:
   ```bash
-  rustup target add wasm32v1-none wasm32-unknown-unknown
+  rustup target add wasm32v1-none
   ```
 - [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli):
   ```bash

@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/polaiLabs/polai-contracts/security/advisories/new
+    about: Privately report smart contract or escrow vulnerabilities via GitHub Security Advisories.
+  - name: GitHub Discussions & Q&A
+    url: https://github.com/polaiLabs/polai-contracts/discussions
+    about: Ask Stellar Soroban architecture questions or propose protocol ideas.
+  - name: Inspect Live Testnet Contract
+    url: https://stellar.expert/explorer/testnet/contract/CBKKIIGUXVIZIUTTLGDF4M3AQB3724RHIWDG62T3MS7MVCAJPJVDX73L
+    about: View the deployed Polai Soroban prediction market contract on Stellar Expert.
