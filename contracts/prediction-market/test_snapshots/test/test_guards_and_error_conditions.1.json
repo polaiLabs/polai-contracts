@@ -89,7 +89,7 @@
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
                 },
                 {
-                  "string": "Valid Market"
+                  "string": "Valid Stellar Market"
                 },
                 {
                   "string": "desc"
@@ -399,7 +399,7 @@
                       "symbol": "title"
                     },
                     "val": {
-                      "string": "Valid Market"
+                      "string": "Valid Stellar Market"
                     }
                   },
                   {
@@ -542,6 +542,18 @@
                       },
                       "val": {
                         "u64": "1"
+                      }
+                    },
+                    {
+                      "key": {
+                        "vec": [
+                          {
+                            "symbol": "Paused"
+                          }
+                        ]
+                      },
+                      "val": {
+                        "bool": false
                       }
                     },
                     {
