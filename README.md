@@ -1,5 +1,9 @@
 # Polai on Stellar — Soroban Prediction Market Smart Contracts
 
+[![Contracts CI](https://github.com/polaiLabs/polai-contracts/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/polaiLabs/polai-contracts/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-fdda24.svg)](./LICENSE)
+[![Built on Stellar Soroban](https://img.shields.io/badge/Built%20on-Stellar%20Soroban-000000.svg?logo=stellar)](https://stellar.org/soroban)
+
 Decentralized, non-custodial binary parimutuel prediction market protocol built natively on **Stellar Soroban** with **SEP-41 / Stellar Asset Contract (SAC)** token escrow.
 
 ## Architecture on Stellar
