@@ -2,7 +2,8 @@
 #![allow(deprecated)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, Env, String,
+    contract, contracterror, contractimpl, contracttype, symbol_short, token, Address, BytesN, Env,
+    String, Vec,
 };
 
 #[contracterror]
@@ -22,6 +23,7 @@ pub enum Error {
     NoWinningsToClaim = 11,
     Overflow = 12,
     EmptyTitle = 13,
+    ContractPaused = 14,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -51,6 +53,16 @@ pub struct Market {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[contracttype]
+pub struct MarketOdds {
+    pub total_yes_amount: i128,
+    pub total_no_amount: i128,
+    pub total_pool: i128,
+    pub yes_bps: u32,
+    pub no_bps: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[contracttype]
 pub struct Bet {
     pub user: Address,
     pub market_id: u64,
@@ -64,20 +76,23 @@ pub struct Bet {
 pub enum DataKey {
     Admin,
     Token,
+    Paused,
     MarketCounter,
     Market(u64),
     UserBet(Address, u64),
 }
 
-const STORAGE_TTL_THRESHOLD: u32 = 17280; // ~1 day in ledgers
-const STORAGE_TTL_EXTEND: u32 = 518400; // ~30 days in ledgers
+const STORAGE_TTL_THRESHOLD: u32 = 17280; // ~1 day in Stellar ledgers
+const STORAGE_TTL_EXTEND: u32 = 518400; // ~30 days in Stellar ledgers
+const MAX_LIST_LIMIT: u32 = 25;
+const BPS_DENOMINATOR: i128 = 10_000;
 
 #[contract]
 pub struct PredictionMarketContract;
 
 #[contractimpl]
 impl PredictionMarketContract {
-    /// Initialize contract with admin address and collateral SAC/token address
+    /// Initialize the Polai Stellar prediction market contract with admin and SEP-41 / SAC token address
     pub fn init(env: Env, admin: Address, token: Address) -> Result<(), Error> {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(Error::AlreadyInitialized);
@@ -85,6 +100,7 @@ impl PredictionMarketContract {
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
         env.storage().instance().set(&DataKey::Token, &token);
+        env.storage().instance().set(&DataKey::Paused, &false);
         env.storage().instance().set(&DataKey::MarketCounter, &0u64);
         env.storage()
             .instance()
@@ -92,7 +108,44 @@ impl PredictionMarketContract {
         Ok(())
     }
 
-    /// Create a new binary prediction market denominated in the protocol collateral token
+    /// Upgrade contract WASM bytecode (admin only; standard Soroban upgradeability pattern)
+    pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) -> Result<(), Error> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        admin.require_auth();
+
+        env.deployer()
+            .update_current_contract_wasm(new_wasm_hash.clone());
+        env.storage()
+            .instance()
+            .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
+        env.events()
+            .publish((symbol_short!("upgraded"), admin), new_wasm_hash);
+        Ok(())
+    }
+
+    /// Pause or unpause new market creation and betting (admin circuit breaker; claims remain open)
+    pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(Error::NotInitialized)?;
+        admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Paused, &paused);
+        env.storage()
+            .instance()
+            .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
+        env.events()
+            .publish((symbol_short!("paused"), admin), paused);
+        Ok(())
+    }
+
+    /// Create a new binary prediction market denominated in the protocol SEP-41 / SAC collateral token
     pub fn create_market(
         env: Env,
         creator: Address,
@@ -106,6 +159,15 @@ impl PredictionMarketContract {
             .instance()
             .get(&DataKey::Token)
             .ok_or(Error::NotInitialized)?;
+
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Err(Error::ContractPaused);
+        }
 
         creator.require_auth();
 
@@ -160,7 +222,7 @@ impl PredictionMarketContract {
         Ok(counter)
     }
 
-    /// Place a collateralized bet on an outcome (Yes = 1, No = 2)
+    /// Place a collateralized bet on an outcome (Yes = 1, No = 2) using the Stellar SAC token
     pub fn place_bet(
         env: Env,
         user: Address,
@@ -168,6 +230,15 @@ impl PredictionMarketContract {
         outcome_choice: u32,
         amount: i128,
     ) -> Result<(), Error> {
+        if env
+            .storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+        {
+            return Err(Error::ContractPaused);
+        }
+
         user.require_auth();
 
         if amount <= 0 {
@@ -195,7 +266,6 @@ impl PredictionMarketContract {
             return Err(Error::MarketAlreadyResolved);
         }
 
-        // Load or create user's bet record
         let bet_key = DataKey::UserBet(user.clone(), market_id);
         let mut user_bet = env.storage().persistent().get(&bet_key).unwrap_or(Bet {
             user: user.clone(),
@@ -229,7 +299,7 @@ impl PredictionMarketContract {
             _ => return Err(Error::InvalidOutcome),
         }
 
-        // Pull collateral tokens from user into contract escrow
+        // Pull SEP-41 / SAC collateral tokens from user into contract escrow
         let contract_address = env.current_contract_address();
         let token_client = token::Client::new(&env, &market.token);
         token_client.transfer(&user, &contract_address, &amount);
@@ -257,7 +327,7 @@ impl PredictionMarketContract {
         Ok(())
     }
 
-    /// Resolve a market (market resolver or contract admin authorization required)
+    /// Resolve a market (market resolver or protocol admin authorization required)
     pub fn resolve_market(
         env: Env,
         caller: Address,
@@ -338,38 +408,13 @@ impl PredictionMarketContract {
             return Err(Error::BetAlreadyClaimed);
         }
 
-        let total_pool = market
-            .total_yes_amount
-            .checked_add(market.total_no_amount)
-            .ok_or(Error::Overflow)?;
-
-        let payout: i128 = if market.outcome == Outcome::Invalid {
-            bet.amount
-        } else if bet.outcome == market.outcome {
-            let winning_pool = match market.outcome {
-                Outcome::Yes => market.total_yes_amount,
-                Outcome::No => market.total_no_amount,
-                _ => 0,
-            };
-
-            if winning_pool <= 0 {
-                return Err(Error::NoWinningsToClaim);
-            }
-
-            bet.amount
-                .checked_mul(total_pool)
-                .ok_or(Error::Overflow)?
-                .checked_div(winning_pool)
-                .ok_or(Error::NoWinningsToClaim)?
-        } else {
-            return Err(Error::NoWinningsToClaim);
-        };
+        let payout = Self::calculate_payout(&market, &bet)?;
 
         if payout <= 0 {
             return Err(Error::NoWinningsToClaim);
         }
 
-        // Effects before interactions: mark claimed before transferring tokens
+        // Checks-effects-interactions: mark claimed before releasing escrowed tokens
         bet.claimed = true;
         env.storage().persistent().set(&bet_key, &bet);
         env.storage()
@@ -379,7 +424,6 @@ impl PredictionMarketContract {
             .instance()
             .extend_ttl(STORAGE_TTL_THRESHOLD, STORAGE_TTL_EXTEND);
 
-        // Release escrowed collateral payout to winner
         let contract_address = env.current_contract_address();
         let token_client = token::Client::new(&env, &market.token);
         token_client.transfer(&contract_address, &user, &payout);
@@ -396,6 +440,122 @@ impl PredictionMarketContract {
             .persistent()
             .get(&DataKey::Market(market_id))
             .ok_or(Error::MarketNotFound)
+    }
+
+    /// Read paginated markets directly from Soroban storage (capped at 25 per call)
+    pub fn list_markets(env: Env, start_id: u64, limit: u32) -> Vec<Market> {
+        let total = Self::get_market_count(env.clone());
+        let mut results = Vec::new(&env);
+        if total == 0 || limit == 0 {
+            return results;
+        }
+
+        let capped_limit = if limit > MAX_LIST_LIMIT {
+            MAX_LIST_LIMIT
+        } else {
+            limit
+        };
+        let first = if start_id == 0 { 1 } else { start_id };
+        let mut id = first;
+        let mut collected = 0u32;
+
+        while id <= total && collected < capped_limit {
+            if let Some(market) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, Market>(&DataKey::Market(id))
+            {
+                results.push_back(market);
+                collected += 1;
+            }
+            id = match id.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+
+        results
+    }
+
+    /// Compute implied parimutuel odds in basis points (0..=10000) for composable Soroban callers
+    pub fn get_market_odds(env: Env, market_id: u64) -> Result<MarketOdds, Error> {
+        let market: Market = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Market(market_id))
+            .ok_or(Error::MarketNotFound)?;
+
+        let total_pool = market
+            .total_yes_amount
+            .checked_add(market.total_no_amount)
+            .ok_or(Error::Overflow)?;
+
+        let (yes_bps, no_bps) = if total_pool <= 0 {
+            (5_000u32, 5_000u32)
+        } else {
+            let yes_scaled = market
+                .total_yes_amount
+                .checked_mul(BPS_DENOMINATOR)
+                .ok_or(Error::Overflow)?
+                .checked_div(total_pool)
+                .ok_or(Error::Overflow)?;
+            let yb = yes_scaled as u32;
+            (yb, 10_000u32.saturating_sub(yb))
+        };
+
+        Ok(MarketOdds {
+            total_yes_amount: market.total_yes_amount,
+            total_no_amount: market.total_no_amount,
+            total_pool,
+            yes_bps,
+            no_bps,
+        })
+    }
+
+    /// Preview a user's projected or settled payout without mutating state
+    pub fn get_payout_preview(env: Env, user: Address, market_id: u64) -> Result<i128, Error> {
+        let market: Market = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Market(market_id))
+            .ok_or(Error::MarketNotFound)?;
+
+        let bet: Bet = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UserBet(user, market_id))
+            .ok_or(Error::NoWinningsToClaim)?;
+
+        if market.outcome == Outcome::Pending {
+            let total_pool = market
+                .total_yes_amount
+                .checked_add(market.total_no_amount)
+                .ok_or(Error::Overflow)?;
+            let side_pool = match bet.outcome {
+                Outcome::Yes => market.total_yes_amount,
+                Outcome::No => market.total_no_amount,
+                _ => 0,
+            };
+            if side_pool <= 0 {
+                return Ok(0);
+            }
+            return bet
+                .amount
+                .checked_mul(total_pool)
+                .ok_or(Error::Overflow)?
+                .checked_div(side_pool)
+                .ok_or(Error::Overflow);
+        }
+
+        if bet.claimed {
+            return Ok(0);
+        }
+
+        match Self::calculate_payout(&market, &bet) {
+            Ok(p) => Ok(p),
+            Err(Error::NoWinningsToClaim) => Ok(0),
+            Err(e) => Err(e),
+        }
     }
 
     /// Read user bet details
@@ -421,12 +581,20 @@ impl PredictionMarketContract {
             .ok_or(Error::NotInitialized)
     }
 
-    /// Read protocol collateral token address
+    /// Read protocol SEP-41 / SAC collateral token address
     pub fn get_token(env: Env) -> Result<Address, Error> {
         env.storage()
             .instance()
             .get(&DataKey::Token)
             .ok_or(Error::NotInitialized)
+    }
+
+    /// Read emergency pause status
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
     }
 
     /// Read current collateral balance held in escrow by this contract
@@ -439,6 +607,37 @@ impl PredictionMarketContract {
         let contract_address = env.current_contract_address();
         let token_client = token::Client::new(&env, &token_address);
         Ok(token_client.balance(&contract_address))
+    }
+
+    fn calculate_payout(market: &Market, bet: &Bet) -> Result<i128, Error> {
+        let total_pool = market
+            .total_yes_amount
+            .checked_add(market.total_no_amount)
+            .ok_or(Error::Overflow)?;
+
+        if market.outcome == Outcome::Invalid {
+            return Ok(bet.amount);
+        }
+
+        if bet.outcome != market.outcome {
+            return Err(Error::NoWinningsToClaim);
+        }
+
+        let winning_pool = match market.outcome {
+            Outcome::Yes => market.total_yes_amount,
+            Outcome::No => market.total_no_amount,
+            _ => 0,
+        };
+
+        if winning_pool <= 0 {
+            return Err(Error::NoWinningsToClaim);
+        }
+
+        bet.amount
+            .checked_mul(total_pool)
+            .ok_or(Error::Overflow)?
+            .checked_div(winning_pool)
+            .ok_or(Error::NoWinningsToClaim)
     }
 }
 

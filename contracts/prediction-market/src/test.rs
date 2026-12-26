@@ -65,16 +65,22 @@ fn test_prediction_market_lifecycle_with_token_escrow() {
     assert_eq!(ctx.client.get_admin(), ctx.admin);
     assert_eq!(ctx.client.get_token(), ctx.token_id);
     assert_eq!(ctx.client.get_escrow_balance(), 0);
+    assert!(!ctx.client.is_paused());
 
     let market_id = ctx.client.create_market(
         &ctx.creator,
         &ctx.resolver,
-        &String::from_str(&ctx.env, "Will Soroban reach 50M transactions?"),
-        &String::from_str(&ctx.env, "Prediction on Stellar network activity"),
+        &String::from_str(&ctx.env, "Will Stellar Soroban surpass 50M invocations?"),
+        &String::from_str(&ctx.env, "Resolves YES on Stellar Horizon & RPC metrics"),
         &5000,
     );
     assert_eq!(market_id, 1);
     assert_eq!(ctx.client.get_market_count(), 1);
+
+    // Default odds before liquidity are 50/50 (5000 bps each)
+    let initial_odds = ctx.client.get_market_odds(&market_id);
+    assert_eq!(initial_odds.yes_bps, 5000);
+    assert_eq!(initial_odds.no_bps, 5000);
 
     // user1 bets 100 on YES, then adds another 100 on YES (total 200 YES)
     ctx.client.place_bet(&user1, &market_id, &1, &100);
@@ -83,6 +89,13 @@ fn test_prediction_market_lifecycle_with_token_escrow() {
     ctx.client.place_bet(&user2, &market_id, &1, &200);
     // user3 bets 600 on NO (total NO = 600, total pool = 1000)
     ctx.client.place_bet(&user3, &market_id, &2, &600);
+
+    // Verify implied basis-point odds (40% YES / 60% NO) and live payout preview
+    let odds = ctx.client.get_market_odds(&market_id);
+    assert_eq!(odds.total_pool, 1000);
+    assert_eq!(odds.yes_bps, 4000);
+    assert_eq!(odds.no_bps, 6000);
+    assert_eq!(ctx.client.get_payout_preview(&user1, &market_id), 500);
 
     // Verify token escrow balances
     assert_eq!(ctx.token.balance(&user1), 800);
@@ -106,9 +119,11 @@ fn test_prediction_market_lifecycle_with_token_escrow() {
     assert_eq!(resolved.resolved_at, 6000);
 
     // user1 and user2 each own 50% of YES pool -> each receives 500 from 1000 pool
+    assert_eq!(ctx.client.get_payout_preview(&user3, &market_id), 0);
     let payout1 = ctx.client.claim_winnings(&user1, &market_id);
     assert_eq!(payout1, 500);
     assert_eq!(ctx.token.balance(&user1), 1300);
+    assert_eq!(ctx.client.get_payout_preview(&user1, &market_id), 0);
 
     let payout2 = ctx.client.claim_winnings(&user2, &market_id);
     assert_eq!(payout2, 500);
@@ -138,8 +153,8 @@ fn test_invalid_market_refunds_all_bettors() {
     let market_id = ctx.client.create_market(
         &ctx.creator,
         &ctx.resolver,
-        &String::from_str(&ctx.env, "Ambiguous Event"),
-        &String::from_str(&ctx.env, "Will be invalidated"),
+        &String::from_str(&ctx.env, "Will Stellar Protocol 26 upgrade activate?"),
+        &String::from_str(&ctx.env, "Invalidated for test verification"),
         &5000,
     );
 
@@ -155,6 +170,77 @@ fn test_invalid_market_refunds_all_bettors() {
     assert_eq!(ctx.token.balance(&user1), 500);
     assert_eq!(ctx.token.balance(&user2), 500);
     assert_eq!(ctx.client.get_escrow_balance(), 0);
+}
+
+#[test]
+fn test_pause_circuit_breaker_and_market_pagination() {
+    let ctx = setup_test();
+    let user1 = Address::generate(&ctx.env);
+    ctx.token_admin.mint(&user1, &1000);
+
+    let m1 = ctx.client.create_market(
+        &ctx.creator,
+        &ctx.resolver,
+        &String::from_str(&ctx.env, "Stellar Market 1"),
+        &String::from_str(&ctx.env, "Soroban DeFi TVL"),
+        &5000,
+    );
+    let m2 = ctx.client.create_market(
+        &ctx.creator,
+        &ctx.resolver,
+        &String::from_str(&ctx.env, "Stellar Market 2"),
+        &String::from_str(&ctx.env, "Stellar Protocol Upgrade"),
+        &6000,
+    );
+    let _m3 = ctx.client.create_market(
+        &ctx.creator,
+        &ctx.resolver,
+        &String::from_str(&ctx.env, "Stellar Market 3"),
+        &String::from_str(&ctx.env, "Stellar USDC Volume"),
+        &7000,
+    );
+
+    // Paginated on-chain list_markets
+    let page1 = ctx.client.list_markets(&1, &2);
+    assert_eq!(page1.len(), 2);
+    assert_eq!(page1.get(0).unwrap().id, m1);
+    assert_eq!(page1.get(1).unwrap().id, m2);
+
+    let page2 = ctx.client.list_markets(&3, &5);
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2.get(0).unwrap().id, 3);
+
+    // Place bet before pause
+    ctx.client.place_bet(&user1, &m1, &1, &250);
+
+    // Pause contract: creating new markets and placing bets are blocked
+    ctx.client.set_paused(&true);
+    assert!(ctx.client.is_paused());
+
+    assert_eq!(
+        ctx.client.try_create_market(
+            &ctx.creator,
+            &ctx.resolver,
+            &String::from_str(&ctx.env, "Blocked Market"),
+            &String::from_str(&ctx.env, "desc"),
+            &8000,
+        ),
+        Err(Ok(Error::ContractPaused))
+    );
+    assert_eq!(
+        ctx.client.try_place_bet(&user1, &m1, &1, &100),
+        Err(Ok(Error::ContractPaused))
+    );
+
+    // Resolution and user payout claims remain unblocked while paused (funds never trapped)
+    ctx.client.resolve_market(&ctx.resolver, &m1, &1);
+    assert_eq!(ctx.client.claim_winnings(&user1, &m1), 250);
+    assert_eq!(ctx.token.balance(&user1), 1000);
+
+    // Unpause restores betting
+    ctx.client.set_paused(&false);
+    ctx.client.place_bet(&user1, &m2, &2, &100);
+    assert_eq!(ctx.client.get_escrow_balance(), 100);
 }
 
 #[test]
@@ -188,7 +274,7 @@ fn test_guards_and_error_conditions() {
         ctx.client.try_create_market(
             &ctx.creator,
             &ctx.resolver,
-            &String::from_str(&ctx.env, "Past Market"),
+            &String::from_str(&ctx.env, "Past Stellar Market"),
             &String::from_str(&ctx.env, "desc"),
             &999,
         ),
@@ -198,7 +284,7 @@ fn test_guards_and_error_conditions() {
     let market_id = ctx.client.create_market(
         &ctx.creator,
         &ctx.resolver,
-        &String::from_str(&ctx.env, "Valid Market"),
+        &String::from_str(&ctx.env, "Valid Stellar Market"),
         &String::from_str(&ctx.env, "desc"),
         &5000,
     );

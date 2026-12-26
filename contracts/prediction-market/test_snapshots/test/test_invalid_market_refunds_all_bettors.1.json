@@ -108,10 +108,10 @@
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
                 },
                 {
-                  "string": "Ambiguous Event"
+                  "string": "Will Stellar Protocol 26 upgrade activate?"
                 },
                 {
-                  "string": "Will be invalidated"
+                  "string": "Invalidated for test verification"
                 },
                 {
                   "u64": "5000"
@@ -487,7 +487,7 @@
                       "symbol": "description"
                     },
                     "val": {
-                      "string": "Will be invalidated"
+                      "string": "Invalidated for test verification"
                     }
                   },
                   {
@@ -527,7 +527,7 @@
                       "symbol": "title"
                     },
                     "val": {
-                      "string": "Ambiguous Event"
+                      "string": "Will Stellar Protocol 26 upgrade activate?"
                     }
                   },
                   {
@@ -741,6 +741,18 @@
                       },
                       "val": {
                         "u64": "1"
+                      }
+                    },
+                    {
+                      "key": {
+                        "vec": [
+                          {
+                            "symbol": "Paused"
+                          }
+                        ]
+                      },
+                      "val": {
+                        "bool": false
                       }
                     },
                     {

@@ -117,6 +117,7 @@
     [],
     [],
     [],
+    [],
     [
       [
         "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFCT4",
@@ -133,10 +134,10 @@
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
                 },
                 {
-                  "string": "Will Soroban reach 50M transactions?"
+                  "string": "Will Stellar Soroban surpass 50M invocations?"
                 },
                 {
-                  "string": "Prediction on Stellar network activity"
+                  "string": "Resolves YES on Stellar Horizon & RPC metrics"
                 },
                 {
                   "u64": "5000"
@@ -148,6 +149,7 @@
         }
       ]
     ],
+    [],
     [],
     [
       [
@@ -351,6 +353,8 @@
     [],
     [],
     [],
+    [],
+    [],
     [
       [
         "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M",
@@ -377,6 +381,7 @@
       ]
     ],
     [],
+    [],
     [
       [
         "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOLZM",
@@ -399,6 +404,7 @@
         }
       ]
     ],
+    [],
     [],
     [
       [
@@ -639,7 +645,7 @@
                       "symbol": "description"
                     },
                     "val": {
-                      "string": "Prediction on Stellar network activity"
+                      "string": "Resolves YES on Stellar Horizon & RPC metrics"
                     }
                   },
                   {
@@ -679,7 +685,7 @@
                       "symbol": "title"
                     },
                     "val": {
-                      "string": "Will Soroban reach 50M transactions?"
+                      "string": "Will Stellar Soroban surpass 50M invocations?"
                     }
                   },
                   {
@@ -964,6 +970,18 @@
                       },
                       "val": {
                         "u64": "1"
+                      }
+                    },
+                    {
+                      "key": {
+                        "vec": [
+                          {
+                            "symbol": "Paused"
+                          }
+                        ]
+                      },
+                      "val": {
+                        "bool": false
                       }
                     },
                     {
