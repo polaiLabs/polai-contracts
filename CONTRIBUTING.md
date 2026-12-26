@@ -1,37 +1,37 @@
-# Contributing to Polai Smart Contracts
+# Contributing to Polai Smart Contracts (Stellar Soroban)
 
-Thank you for your interest in contributing to **Polai**! This repository hosts the Soroban smart contracts for the decentralized prediction market on Stellar.
+Thank you for your interest in contributing to **Polai on Stellar**! This repository hosts the Soroban smart contracts powering Stellar-native binary prediction markets with SEP-41 / SAC token escrow.
 
-## Getting Started
-
-### Prerequisites
-- [Rust toolchain](https://rustup.rs/) (v1.75+)
-- `wasm32-unknown-unknown` target:
+## Prerequisites
+- [Rust toolchain](https://rustup.rs/) (stable)
+- `wasm32v1-none` / `wasm32-unknown-unknown` targets:
   ```bash
-  rustup target add wasm32-unknown-unknown
+  rustup target add wasm32v1-none wasm32-unknown-unknown
   ```
 - [Stellar CLI](https://developers.stellar.org/docs/tools/developer-tools/cli/stellar-cli):
   ```bash
   cargo install --locked stellar-cli
   ```
 
-### Local Development & Testing
+## Local Development & Testing
 ```bash
-# Clone the repository
-git clone https://github.com/polaiLabs/contracts.git
-cd contracts
+# Clone the repository (default branch: dev)
+git clone https://github.com/polaiLabs/polai-contracts.git
+cd polai-contracts
 
-# Run unit and integration tests
+# Format, lint, and run unit + SEP-41 SAC escrow tests
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Build WASM binary
+# Build optimized Soroban WASM binary
 stellar contract build
 ```
 
-## Drips Wave Contributions
-We welcome contributions during active **Drips Wave** sprints!
+## Pull Request & Stellar Wave Guidelines
+We welcome contributions through the **Drips Wave (Stellar Wave)** program:
 
-- Browse issues labeled with `Stellar Wave` or `good first issue`.
-- Please apply for the issue in Drips Wave before submitting a PR.
-- Ensure all tests pass (`cargo test`) and adhere to standard Rust formatting (`cargo fmt --check`).
-- Document any new contract functions, storage keys, or event definitions.
+- Target all Pull Requests against the **`dev`** branch.
+- Browse open issues labeled **`Stellar Wave`** or **`good first issue`**.
+- Keep all smart contract features grounded in Stellar & Soroban standards (SEP-41 tokens, SAC assets, persistent TTL management, structured Soroban events, checked arithmetic).
+- Ensure `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass cleanly before requesting review.
